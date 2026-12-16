@@ -16,6 +16,7 @@ from jhe_mcp.auth.token_verifier import JheTokenVerifier
 from jhe_mcp.config import Settings
 from jhe_mcp.fhir.capabilities import get_capabilities
 from jhe_mcp.omh_registry import all_schema_ids, all_short_names, load_schema, schema_ids_for, short_name
+from jhe_mcp.tools import baseline as baseline_tools
 from jhe_mcp.tools import observation_counts, observation_views
 from jhe_mcp.tools import patients as patient_tools
 from jhe_mcp.tools import study as study_tools
@@ -42,6 +43,7 @@ Tools by purpose:
 - Patients: search_patients, get_patient_demographics, get_patient_date_range
 - Observations: count_patient_observations, count_study_observations,
   summarize_patient_observations, get_patient_observations
+- Baseline: get_patient_baseline_deviation(patient_id) compares recent days with the patient's own normal
 - OMH schemas: get_omh_schema(name); also browsable as resources at omh://schema/<name>
 - Capabilities: get_server_capabilities
 
@@ -371,5 +373,39 @@ def build_server(
         if auth_msg := await _before():
             return auth_msg
         return await observation_views.get_patient_date_range(patient_id=patient_id, base_url=base_url)
+
+    @mcp.tool()
+    async def get_patient_baseline_deviation(
+        patient_id: str,
+        data_types: list[str] | None = None,
+        recent_days: int = 14,
+        sd_multiplier: float = 2.0,
+        include_daily: bool = False,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict | str:
+        """Compare a patient's recent days against their own baseline.
+
+        Baseline = mean of all days before the last `recent_days`; normal band =
+        baseline mean +/- `sd_multiplier` standard deviations. Defaults to
+        data_types heart-rate and sleep-duration (sleep-duration is in seconds).
+        Returns, per data type: baseline {mean, sd, band_low, band_high, days},
+        recent {mean, change_vs_baseline_mean, days_outside_band} and
+        outside_band_days [{date, value, direction}]. include_daily=true adds the
+        per-day series (for charting). Use this to explain what a patient's normal
+        is and how they deviated from it, instead of computing statistics yourself.
+        """
+        if auth_msg := await _before():
+            return auth_msg
+        return await baseline_tools.get_patient_baseline_deviation(
+            patient_id=patient_id,
+            data_types=data_types,
+            recent_days=recent_days,
+            sd_multiplier=sd_multiplier,
+            include_daily=include_daily,
+            start=start,
+            end=end,
+            base_url=base_url,
+        )
 
     return mcp

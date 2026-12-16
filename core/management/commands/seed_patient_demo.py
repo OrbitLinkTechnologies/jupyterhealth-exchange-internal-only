@@ -38,6 +38,35 @@ from core.models import (
 
 MINIMUM_PLAUSIBLE_AGE_DAYS = 365
 
+# --deviation-days: the shift reached on the last day, ramped in evenly over the window.
+DEVIATION_HEART_RATE_RISE = 8.0  # bpm
+DEVIATION_SLEEP_DROP_SEC = 5400  # 1.5 hours
+DEVIATION_MIN_SLEEP_SEC = 3 * 3600
+
+
+def apply_deviation(records, progress):
+    """Shift one day's records toward the deviation: heart rate up, sleep down.
+
+    ``progress`` is the share of the full shift for this day, from just above 0 on the
+    first drifting day to 1.0 on the last. The three sleep records carry the same total,
+    so they are moved together; the light sleep stage absorbs the loss so the stages
+    still add up to the total.
+    """
+    heart_rate = records["omh:heart-rate:2.0"]["body"]["heart_rate"]
+    heart_rate["value"] = round(heart_rate["value"] + DEVIATION_HEART_RATE_RISE * progress, 1)
+
+    duration = records["omh:sleep-duration:2.0"]["body"]["sleep_duration"]
+    new_total = min(
+        duration["value"],
+        max(DEVIATION_MIN_SLEEP_SEC, duration["value"] - int(DEVIATION_SLEEP_DROP_SEC * progress)),
+    )
+    lost = duration["value"] - new_total
+    duration["value"] = new_total
+    records["omh:sleep-episode:1.1"]["body"]["total_sleep_time"]["value"] = new_total
+    stage = records["ieee:sleep-stage-summary:1.0"]["body"]["sleep_stage_summary"]
+    stage["total_sleep_time"]["value"] = new_total
+    stage["light_sleep_duration"]["value"] = max(0, stage["light_sleep_duration"]["value"] - lost)
+
 
 def required_concepts():
     codes = [(OMH, CGM_CODE)] + [(system, code) for code, system, _label in WEARABLE_SCOPES]
@@ -79,11 +108,22 @@ class Command(BaseCommand):
             default=None,
             help="Attach demo data to this patient, by the id field of /api/v1/patients (not jheUserId).",
         )
+        parser.add_argument(
+            "--deviation-days",
+            type=int,
+            default=0,
+            help="Make the last N days drift from the baseline: heart rate rises and sleep drops. "
+            "0 (the default) leaves the data as generated.",
+        )
 
     def handle(self, *args, **options):
         patient_id = options.get("patient_id")
         if not patient_id:
             raise CommandError("--patient-id is required.")
+
+        deviation_days = options.get("deviation_days") or 0
+        if not 0 <= deviation_days <= WEARABLE_MIN_DAYS // 2:
+            raise CommandError(f"--deviation-days must be between 0 and {WEARABLE_MIN_DAYS // 2}.")
 
         patient = Patient.objects.filter(pk=patient_id).first()
         if not patient:
@@ -152,6 +192,9 @@ class Command(BaseCommand):
             start_day = today - timedelta(days=wearable_days - 1)
             for offset in range(wearable_days):
                 records = generate_wearable_day(start_day + timedelta(days=offset), offset, age, risk, rng)
+                drift_day = offset - (wearable_days - deviation_days)
+                if drift_day >= 0:
+                    apply_deviation(records, (drift_day + 1) / deviation_days)
                 for code, _system, _label in WEARABLE_SCOPES:
                     observations.append(build_observation(patient, concepts[code], wearable_source, records[code]))
 
