@@ -50,6 +50,12 @@ omh-shim calls them ``body_weight`` and ``body_height`` while OW's SeriesType en
 calls them ``weight`` and ``height``. The ``types`` query parameter and the
 timeseries dedupe key use the OW name; the ``convert()`` call keeps the omh-shim name.
 
+
+``blood_pressure`` is the one type omh-shim cannot convert yet. OW stores a reading
+as two series, ``blood_pressure_systolic`` and ``blood_pressure_diastolic``, so both
+are asked for in one request, paired by ``_pair_blood_pressure`` and built by
+``_blood_pressure_data_point`` (see ``LOCAL_CONVERTERS``).
+
 ``RAW_SUPPORTED_TYPES`` stays heart rate only. Raw mode has never ingested
 anything (#746), so it is not widened alongside the normalized types.
 
@@ -64,6 +70,7 @@ are refetched on every poll. See ``Fetcher.lookback``.
 """
 
 import logging
+import uuid
 from collections import namedtuple
 from datetime import UTC, datetime, timedelta
 
@@ -96,11 +103,14 @@ PAGE_LIMIT = 100
 MAX_PAGES = 200
 HEART_RATE_CODE = "omh:heart-rate:2.0"
 BLOOD_GLUCOSE_CODE = "omh:blood-glucose:4.0"
+BLOOD_PRESSURE_CODE = "omh:blood-pressure:4.0"
+BLOOD_PRESSURE_SERIES = ("blood_pressure_systolic", "blood_pressure_diastolic")
 
 OW_TYPE_TO_CODE = {
     "heart_rate": HEART_RATE_CODE,
     "resting_heart_rate": HEART_RATE_CODE,
     "blood_glucose": BLOOD_GLUCOSE_CODE,
+    "blood_pressure": BLOOD_PRESSURE_CODE,
     "oxygen_saturation": "omh:oxygen-saturation:2.0",
     "respiratory_rate": "omh:respiratory-rate:2.0",
     "body_weight": "omh:body-weight:3.0",
@@ -124,6 +134,8 @@ OW_TYPE_TO_ROUTE = {
 OW_TYPE_TO_SERIES = {
     "body_weight": "weight",
     "body_height": "height",
+    # One reading is two OW series; both are asked for in one request and paired.
+    "blood_pressure": list(BLOOD_PRESSURE_SERIES),
 }
 OW_TYPE_TO_SHIM_TYPE = {
     "workout": "physical_activity",
@@ -202,6 +214,66 @@ def _data_source_for(record, default, cache):
             defaults={"name": provider.replace("_", " ").title(), "type": "personal_device"},
         )
     return cache[provider]
+
+
+def _pair_blood_pressure(records):
+    """Join OW's separate systolic and diastolic samples into one reading each.
+
+    OW stores one blood pressure reading as two timeseries samples with the same
+    timestamp and source, and its API returns no id that links them. A half with
+    no partner is skipped, because omh:blood-pressure:4.0 needs both numbers.
+    """
+    halves = {}
+    for record in records:
+        series = record.get("type")
+        if series not in BLOOD_PRESSURE_SERIES:
+            continue
+        source = record.get("source") or {}
+        key = (record.get("timestamp"), source.get("provider"), source.get("device"))
+        halves.setdefault(key, {})[series] = record
+
+    for (timestamp, _provider, _device), pair in halves.items():
+        if len(pair) != len(BLOOD_PRESSURE_SERIES):
+            continue
+        systolic = pair["blood_pressure_systolic"]
+        yield {
+            "type": "blood_pressure",
+            "timestamp": timestamp,
+            "systolic": systolic["value"],
+            "diastolic": pair["blood_pressure_diastolic"]["value"],
+            "source": systolic.get("source"),
+        }
+
+
+def _blood_pressure_data_point(record):
+    """Build an omh:blood-pressure:4.0 data point from one paired reading.
+
+    omh-shim 2.2.0 has no blood pressure converter, so this builds the data point
+    in the same shape omh-shim builds the others. Observation.save() validates it
+    against the schema. Move it into omh-shim once omh-shim converts blood pressure.
+    """
+    header = {
+        "uuid": str(uuid.uuid4()),
+        "schema_id": {"namespace": "omh", "name": "blood-pressure", "version": "4.0"},
+        "source_creation_date_time": timezone.now().isoformat(),
+        "modality": "sensed",
+    }
+    source = record.get("source") or {}
+    reference = source.get("device") or source.get("provider")
+    if reference:
+        header["external_datasheets"] = [{"datasheet_type": "manufacturer", "datasheet_reference": str(reference)}]
+    body = {
+        "systolic_blood_pressure": {"value": float(record["systolic"]), "unit": "mmHg"},
+        "diastolic_blood_pressure": {"value": float(record["diastolic"]), "unit": "mmHg"},
+        "effective_time_frame": {"date_time": datetime.fromisoformat(record["timestamp"]).isoformat()},
+    }
+    return {"header": header, "body": body}
+
+
+# Types omh-shim cannot convert yet, built here instead.
+LOCAL_CONVERTERS = {
+    "blood_pressure": _blood_pressure_data_point,
+}
 
 
 class Command(BaseCommand):
@@ -470,12 +542,14 @@ class Command(BaseCommand):
             else:
                 dedupe_key = lambda record: self._summary_dedupe_key(ow_user_id, ow_type, record)
 
+        def records(start_time, end_time):
+            fetched = self._fetch_page(user, ow_api_url, ow_api_key, ow_user_id, path, params(start_time, end_time))
+            return _pair_blood_pressure(fetched) if ow_type == "blood_pressure" else fetched
+
         return Fetcher(
             system=NORMALIZED_SYSTEM,
             shim_source="ow_normalized",
-            records=lambda start_time, end_time: self._fetch_page(
-                user, ow_api_url, ow_api_key, ow_user_id, path, params(start_time, end_time)
-            ),
+            records=records,
             dedupe_key=dedupe_key,
             lookback=self._sleep_lookback() if ow_type in LOOKBACK_TYPES else None,
         )
@@ -525,8 +599,12 @@ class Command(BaseCommand):
         data_source_cache = {}
         for record in fetcher.records(start_time, end_time):
             try:
-                shim_type = OW_TYPE_TO_SHIM_TYPE.get(ow_type, ow_type)
-                omh_record = convert(source=fetcher.shim_source, data_type=shim_type, sample=record, tz=UTC)
+                local_converter = LOCAL_CONVERTERS.get(ow_type)
+                if local_converter is not None:
+                    omh_record = local_converter(record)
+                else:
+                    shim_type = OW_TYPE_TO_SHIM_TYPE.get(ow_type, ow_type)
+                    omh_record = convert(source=fetcher.shim_source, data_type=shim_type, sample=record, tz=UTC)
             except Exception:
                 logger.warning("Skipping unconvertible record for user=%s type=%s", user.id, ow_type, exc_info=True)
                 continue
