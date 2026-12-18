@@ -1078,25 +1078,32 @@ def test_seed_gives_oura_every_supported_scope(seeded):
     scopes = set(
         DataSourceSupportedScope.objects.filter(data_source=oura).values_list("scope_code__coding_code", flat=True)
     )
-    expected = set(OW_TYPE_TO_CODE.values()) - {"omh:blood-glucose:4.0"}
+    # Oura rings measure neither blood glucose nor blood pressure.
+    expected = set(OW_TYPE_TO_CODE.values()) - {"omh:blood-glucose:4.0", "omh:blood-pressure:4.0"}
     assert expected <= scopes, f"missing from the Oura data source: {sorted(expected - scopes)}"
 
 
 def test_every_polled_timeseries_type_is_a_real_ow_series():
-    """The poll map is mostly keyed by omh-shim data type; OW's timeseries names differ for two."""
+    """The poll map is mostly keyed by omh-shim data type; OW's timeseries names differ for a few."""
     from core.management.commands.ow_poll import OW_TYPE_TO_CODE, OW_TYPE_TO_ROUTE, OW_TYPE_TO_SERIES
 
     ow_series_names = {
         "heart_rate",
         "resting_heart_rate",
         "blood_glucose",
+        "blood_pressure_systolic",
+        "blood_pressure_diastolic",
         "oxygen_saturation",
         "respiratory_rate",
         "weight",
         "height",
     }
     timeseries_types = [t for t in OW_TYPE_TO_CODE if t not in OW_TYPE_TO_ROUTE]
-    requested = {OW_TYPE_TO_SERIES.get(t, t) for t in timeseries_types}
+    requested = set()
+    for t in timeseries_types:
+        series = OW_TYPE_TO_SERIES.get(t, t)
+        # blood_pressure asks for two series in one request.
+        requested.update(series if isinstance(series, list) else [series])
     assert requested <= ow_series_names, f"not OW series names: {sorted(requested - ow_series_names)}"
 
 
@@ -1235,3 +1242,113 @@ def test_unseen_provider_gets_its_own_data_source(db, ow_user, patient_with_cons
     obs = _poll_one_sample(ow_user, patient_with_consent, "garmin")
     assert obs.data_source.ow_provider == "garmin"
     assert obs.data_source.name == "Garmin"
+
+    
+BP_CODE = "omh:blood-pressure:4.0"
+BP_SERIES = ["blood_pressure_systolic", "blood_pressure_diastolic"]
+
+
+@pytest.fixture
+def bp_concept(patient_with_consent):
+    """Blood pressure added to the patient's study and consented, the same way the glucose test does it."""
+    from core.models import StudyPatient, StudyPatientScopeConsent, StudyScopeRequest
+
+    bp = CodeableConcept.objects.create(
+        coding_system="https://w3id.org/openmhealth",
+        coding_code=BP_CODE,
+        text="Blood pressure",
+    )
+    sp = StudyPatient.objects.filter(patient=patient_with_consent).first()
+    StudyScopeRequest.objects.create(study=sp.study, scope_code=bp)
+    StudyPatientScopeConsent.objects.create(
+        study_patient=sp, scope_code=bp, consented=True, consented_time=timezone.now()
+    )
+    return bp
+
+
+def _bp_half(series, value, timestamp="2026-09-20T08:00:00+00:00", provider="withings", device="BPM Core"):
+    """One OW timeseries sample: half of a blood pressure reading."""
+    return {
+        "timestamp": timestamp,
+        "type": series,
+        "value": value,
+        "unit": "mmHg",
+        "source": {"provider": provider, "device": device},
+    }
+
+
+def _poll_blood_pressure(samples):
+    """Run ow_poll with OW serving `samples` only to a request that asks for both blood pressure series."""
+    _set_jhe_setting("module.ow", True)
+    _clear_sync_lock()
+
+    def _get(url, **kwargs):
+        resp = MagicMock(status_code=200)
+        data = samples if kwargs["params"].get("types") == BP_SERIES else []
+        resp.json.return_value = {"data": data, "pagination": {"has_more": False}}
+        return resp
+
+    with patch("core.management.commands.ow_poll.requests.get", side_effect=_get):
+        call_command("ow_poll", stdout=StringIO())
+
+
+def test_blood_pressure_halves_become_one_observation(db, ow_user, patient_with_consent, bp_concept):
+    """OW sends one reading as two samples; JHE must store it as one blood pressure Observation."""
+    _poll_blood_pressure(
+        [
+            _bp_half("blood_pressure_systolic", 120),
+            _bp_half("blood_pressure_diastolic", 80),
+        ]
+    )
+
+    obs = Observation.objects.get(subject_patient=patient_with_consent, codeable_concept=bp_concept)
+    body = obs.omh_data["body"]
+    assert body["systolic_blood_pressure"] == {"value": 120.0, "unit": "mmHg"}
+    assert body["diastolic_blood_pressure"] == {"value": 80.0, "unit": "mmHg"}
+    assert body["effective_time_frame"] == {"date_time": "2026-09-20T08:00:00+00:00"}
+    assert obs.data_source.ow_provider == "withings"
+
+
+def test_blood_pressure_half_without_partner_is_skipped(db, ow_user, patient_with_consent, bp_concept):
+    """omh:blood-pressure:4.0 needs both numbers, so a lone half is skipped and the full reading is still saved."""
+    _poll_blood_pressure(
+        [
+            _bp_half("blood_pressure_systolic", 140, timestamp="2026-09-20T07:00:00+00:00"),
+            _bp_half("blood_pressure_systolic", 120),
+            _bp_half("blood_pressure_diastolic", 80),
+        ]
+    )
+
+    obs = Observation.objects.filter(subject_patient=patient_with_consent, codeable_concept=bp_concept)
+    assert obs.count() == 1
+    assert obs.first().omh_data["body"]["systolic_blood_pressure"]["value"] == 120.0
+
+
+def test_blood_pressure_is_not_duplicated_on_the_next_poll(db, ow_user, patient_with_consent, bp_concept):
+    """OW returns the same reading again on the next poll; it must stay one Observation."""
+    reading = [
+        _bp_half("blood_pressure_systolic", 120),
+        _bp_half("blood_pressure_diastolic", 80),
+    ]
+    _poll_blood_pressure(reading)
+    _poll_blood_pressure(reading)
+
+    assert Observation.objects.filter(subject_patient=patient_with_consent, codeable_concept=bp_concept).count() == 1
+
+
+def test_blood_pressure_pairs_only_halves_from_the_same_device():
+    """Two cuffs measuring at the same moment must not be mixed into one reading."""
+    from core.management.commands.ow_poll import _pair_blood_pressure
+
+    readings = list(
+        _pair_blood_pressure(
+            [
+                _bp_half("blood_pressure_systolic", 120, device="BPM Core"),
+                _bp_half("blood_pressure_diastolic", 80, device="BPM Core"),
+                _bp_half("blood_pressure_systolic", 135, provider="omron", device="M7"),
+                _bp_half("blood_pressure_diastolic", 88, provider="omron", device="M7"),
+            ]
+        )
+    )
+
+    assert sorted((r["systolic"], r["diastolic"]) for r in readings) == [(120, 80), (135, 88)]
